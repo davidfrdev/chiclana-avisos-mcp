@@ -75,7 +75,7 @@ Si eres un agente configurando este servidor para un usuario:
 ### Desde el código
 
 ```bash
-git clone https://github.com/dfernandezdaw/chiclana-avisos-mcp.git
+git clone https://github.com/davidfrdev/chiclana-avisos-mcp.git
 cd chiclana-avisos-mcp
 npm install
 npm run build

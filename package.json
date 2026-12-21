@@ -37,12 +37,12 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/dfernandezdaw/chiclana-avisos-mcp.git"
+    "url": "git+https://github.com/davidfrdev/chiclana-avisos-mcp.git"
   },
   "bugs": {
-    "url": "https://github.com/dfernandezdaw/chiclana-avisos-mcp/issues"
+    "url": "https://github.com/davidfrdev/chiclana-avisos-mcp/issues"
   },
-  "homepage": "https://github.com/dfernandezdaw/chiclana-avisos-mcp#readme",
+  "homepage": "https://github.com/davidfrdev/chiclana-avisos-mcp#readme",
   "engines": {
     "node": ">=20"
   },

@@ -16,6 +16,8 @@ import type {
   GecorEdificio,
   GecorFotoUploadResponse,
   GecorAvisoItem,
+  GecorComentarioAviso,
+  NuevoComentarioInput,
   NuevaIncidenciaInput,
 } from "./types.js";
 
@@ -318,6 +320,44 @@ export class GecorClient {
   async getMisIncidencias(): Promise<GecorAvisoItem[]> {
     const token = await this.ensureAuthenticated();
     return this.post<GecorAvisoItem[]>("Incident/getMisIncidencias", { token });
+  }
+
+  /**
+   * Obtiene los comentarios públicos de un aviso. GECOR devuelve [{"Error":...}] si el token no es válido.
+   */
+  async getComentariosAviso(avisoID: number): Promise<GecorComentarioAviso[]> {
+    const token = await this.ensureAuthenticated();
+    const res = await this.post<GecorComentarioAviso[] | GecorComentarioAviso>("Incident/getComentariosAviso", {
+      token,
+      avisoID,
+    });
+    const list = Array.isArray(res) ? res : [res];
+    const failed = list.find((item) => item && typeof item === "object" && item.Error);
+    if (failed) {
+      throw new Error(`Error al obtener los comentarios del aviso: ${String(failed.Error)}`);
+    }
+    return list.filter((item): item is GecorComentarioAviso => Boolean(item && typeof item === "object"));
+  }
+
+  /**
+   * Publica un comentario en un aviso. `fotoComentario` es la URL devuelta por `guardarFotoBase64`.
+   */
+  async nuevoComentarioAviso(input: NuevoComentarioInput): Promise<Record<string, unknown>> {
+    const token = await this.ensureAuthenticated();
+    const body: Record<string, unknown> = {
+      token,
+      avisoID: input.avisoID,
+      message: input.message,
+      publico: input.publico ?? true,
+    };
+    if (input.fotoComentario) body.fotoComentario = input.fotoComentario;
+
+    const res = await this.post<any>("Incident/newComentarioAviso", body);
+    const created = Array.isArray(res) ? res[0] : res;
+    if (!created || typeof created !== "object" || created.Error) {
+      throw new Error(`Error al publicar el comentario: ${String(created?.Error ?? "respuesta inválida")}`);
+    }
+    return created;
   }
 
   /**

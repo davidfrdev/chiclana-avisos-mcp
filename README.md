@@ -9,6 +9,7 @@ Permite que un agente de IA pueda:
 - Elegir categorías oficiales GECOR y aclarar dudas antes de actuar.
 - Previsualizar un aviso sin enviarlo y registrarlo solo tras confirmación explícita del resumen exacto.
 - Consultar incidencias previamente registradas y su estado.
+- Leer los comentarios de un aviso y añadir comentarios nuevos, con texto y foto opcional, tras confirmación explícita.
 
 ---
 
@@ -107,7 +108,7 @@ Variables de entorno leídas por el proceso MCP:
 
 | Variable | Por defecto | Descripción |
 |---|---|---|
-| `GECOR_TOKEN` | (vacío) | Token de sesión GECOR. Obligatorio para `list_my_avisos` y para enviar avisos; también identifica al peticionario. |
+| `GECOR_TOKEN` | (vacío) | Token de sesión GECOR. Obligatorio para `list_my_avisos`, `list_aviso_comments`, `add_aviso_comment` y para enviar avisos; también identifica al peticionario. |
 | `GECOR_AYTO_ID` | `268` | Municipio activo inicial (Chiclana de la Frontera). |
 | `GECOR_API_URL` | `https://gecorapiwe.azurewebsites.net/api` | URL base de la API de GECOR. |
 | `GECOR_PROCEDENCIA_WEB` | `1390` | Procedencia del aviso cuando la ficha del ayuntamiento en GECOR no incluye `ProcedenciaWeb`. Valores que no sean enteros positivos usan el defecto. |
@@ -129,6 +130,8 @@ Variables de entorno leídas por el proceso MCP:
 | `resolve_location` | Con `lat`+`lng`, devuelve hasta 5 calles cercanas (radio 150 m) con `CalleID` y `Numero`. Con `street_name`, busca en el callejero oficial y devuelve hasta 10 coincidencias (`CalleID`, `Nombre`, `TipoVia`) **sin coordenadas**: no es geocodificación. |
 | `create_aviso_from_photo` | Única herramienta pública para avisos: previsualiza con descripción, categoría GECOR, ubicación y una foto obligatoria (`image_path` o `image_base64`, no ambos); procesa EXIF, reduce la foto si procede y devuelve un resumen con `foto` y un `preview_token` válido 10 minutos y de un solo uso, más una miniatura como contenido de imagen para que el agente redacte y verifique la descripción. Sin `description`, devuelve `phase: need_description` con la miniatura y sin token. Tras confirmación explícita, acepta únicamente `preview_token`, `confirm: true` y `human_confirmed: true`. La foto se sube solo en el envío confirmado. |
 | `list_my_avisos` | Lista las incidencias registradas por el usuario del token con su estado de tramitación. Es la comprobación obligatoria tras un envío ambiguo. |
+| `list_aviso_comments` | Lista los comentarios visibles de un aviso (`avisoID`): `AvisoComentarioID`, `FechaComentario`, `Autor`, `Comentario`, `Publico`, `UrlImage` (avatar del autor) y `UrlFotoComentario` (foto adjunta al comentario, si la hay). Solo lectura; no expone identificadores internos de ciudadano ni de usuario. Los comentarios con `publico: false` no se devuelven. |
+| `add_aviso_comment` | Añade un comentario a un aviso en dos fases, igual que `create_aviso_from_photo`: previsualiza con `avisoID`, `message` (texto obligatorio), `publico` (true por defecto; false lo hace interno) y una foto opcional (`image_path` o `image_base64`, no ambos). La previsualización no publica nada ni sube la foto y devuelve `preview_token` (10 minutos, un solo uso) y la miniatura si hay foto. Tras confirmación explícita, acepta únicamente `preview_token`, `confirm: true` y `human_confirmed: true`. La foto se sube solo en la publicación confirmada y se vincula al comentario. |
 
 ---
 
@@ -153,6 +156,12 @@ La dirección textual no se geocodifica en este proyecto: `resolve_location` por
 - Reducción: los JPEG cuyo lado mayor supera 2048 px se reducen a 2048 px (calidad 85) conservando los segmentos EXIF/XMP originales, incluida la orientación. Si la reducción no es posible, se sube el original y la previsualización lo indica en `foto.aviso_reduccion`. Los PNG se suben sin cambios.
 - Miniatura: la previsualización devuelve al modelo una imagen JPEG de lado mayor ≤ 1024 px (calidad 80) sin EXIF ni GPS, con la orientación ya aplicada; los PNG de hasta 1 MB se devuelven tal cual y los mayores no tienen miniatura. La miniatura nunca se sube: GECOR recibe la copia de 2048 px con EXIF. Si no se puede generar, la previsualización continúa sin ella.
 - La previsualización incluye `foto` con `mime`, `original_bytes`, `upload_bytes`, `width`, `height`, `reducida`, `exif_conservado` y `miniatura` (más `aviso_miniatura` si no se pudo generar).
+
+### Comentarios
+
+- `list_aviso_comments` lee los comentarios visibles de un aviso (`avisoID` de `list_my_avisos`). El campo `UrlImage` es el avatar del autor; la foto adjunta al comentario es `UrlFotoComentario`. Los comentarios con `publico: false` son internos y GECOR no los devuelve al ciudadano.
+- `add_aviso_comment` sigue el mismo flujo en dos fases y la misma guarda de confirmación explícita que los avisos: primero previsualiza sin publicar nada ni subir la foto, muestra el resumen y solo publica tras el sí explícito con `preview_token`, `confirm: true` y `human_confirmed: true`. La foto (JPEG o PNG, mismas reglas que en los avisos) se sube durante la publicación confirmada y viaja como `fotoComentario`.
+- Si la publicación falla con timeout, error de red o 5xx, el resultado es **ambiguo**: consulta `list_aviso_comments` antes de crear una nueva previsualización. Un 4xx sí descarta la publicación. Si se usa `publico: false`, la comprobación con `list_aviso_comments` no mostrará el comentario.
 
 ### Errores y reintentos
 

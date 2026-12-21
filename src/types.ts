@@ -111,6 +111,29 @@ export interface GecorAvisoItem {
   [key: string]: unknown;
 }
 
+export interface GecorComentarioAviso {
+  Error?: string | null;
+  AvisoComentarioID: number;
+  AvisoID: number;
+  UsuarioID?: number;
+  NomUsuario?: string | null;
+  FechaComentario?: string;
+  Comentario?: string | null;
+  Publico?: boolean;
+  CiudadanoID?: number;
+  NombreCiudadano?: string | null;
+  UrlImage?: string | null;
+  UrlFotoComentario?: string | null;
+  [key: string]: unknown;
+}
+
+export interface NuevoComentarioInput {
+  avisoID: number;
+  message: string;
+  publico?: boolean;
+  fotoComentario?: string | null;
+}
+
 export interface NuevaIncidenciaInput {
   token: string;
   ayuntamientoID: number;

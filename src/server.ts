@@ -10,6 +10,7 @@ import {
   type Tool,
 } from "@modelcontextprotocol/sdk/types.js";
 import { GecorApiError, GecorClient } from "./client.js";
+import type { GecorComentarioAviso } from "./types.js";
 import { parsePhoto, type PhotoInfo } from "./photo.js";
 import { DEFAULT_AYTO_ID, PACKAGE_VERSION } from "./config.js";
 
@@ -36,6 +37,16 @@ const PREVIEW_TTL_MS = 10 * 60 * 1000;
 const MAX_PENDING_PREVIEWS = 100;
 const MAX_DESCRIPTION_LENGTH = 1000;
 
+interface PendingCommentPreview {
+  payload: {
+    avisoID: number;
+    message: string;
+    publico: boolean;
+  };
+  photoDataUri?: string;
+  expiresAt: number;
+}
+
 type ToolArgs = Record<string, unknown> | undefined;
 type ToolContent = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
 type ToolResult = { content: ToolContent[]; isError?: boolean };
@@ -45,6 +56,39 @@ function parseCoordinate(value: unknown, min: number, max: number, label: "Latit
   const n = Number(value);
   if (!Number.isFinite(n) || n < min || n > max) throw new Error(`${label} inválida: debe ser un número entre ${min} y ${max}.`);
   return n;
+}
+
+function parseAvisoID(value: unknown): number {
+  const id = Number(value);
+  if (!Number.isSafeInteger(id) || id <= 0) throw new Error("avisoID debe ser un entero positivo.");
+  return id;
+}
+
+/** Proyección pública de un comentario: sin identificadores internos de ciudadano ni de usuario. */
+function mapComentario(raw: GecorComentarioAviso | Record<string, unknown>): Record<string, unknown> {
+  const c = raw as Partial<GecorComentarioAviso>;
+  const nombre = typeof c.NombreCiudadano === "string" ? c.NombreCiudadano.trim() : "";
+  const usuario = typeof c.NomUsuario === "string" ? c.NomUsuario.trim() : "";
+  return {
+    AvisoComentarioID: c.AvisoComentarioID ?? 0,
+    FechaComentario: c.FechaComentario ?? null,
+    Autor: nombre || usuario || null,
+    Comentario: c.Comentario ?? "",
+    Publico: Boolean(c.Publico),
+    UrlImage: c.UrlImage || null,
+    UrlFotoComentario: c.UrlFotoComentario || null,
+  };
+}
+
+function storePendingPreview<T extends { expiresAt: number }>(map: Map<string, T>, token: string, value: T): void {
+  const now = Date.now();
+  for (const [key, pending] of map) if (pending.expiresAt <= now) map.delete(key);
+  while (map.size >= MAX_PENDING_PREVIEWS) {
+    const oldest = map.keys().next().value;
+    if (!oldest) break;
+    map.delete(oldest);
+  }
+  map.set(token, value);
 }
 
 /** Bloque de imagen MCP con la miniatura; nunca va dentro del JSON de texto */
@@ -69,6 +113,7 @@ export function missingLocationMessage(photo: Pick<PhotoInfo, "mime" | "warning"
 
 export function createMcpServer(client: GecorClient = new GecorClient()): Server {
   const pendingPreviews = new Map<string, PendingAvisoPreview>();
+  const pendingCommentPreviews = new Map<string, PendingCommentPreview>();
   const server = new Server(
     {
       name: "chiclana-avisos-mcp",
@@ -182,6 +227,36 @@ export function createMcpServer(client: GecorClient = new GecorClient()): Server
       inputSchema: {
         type: "object",
         properties: {},
+      },
+    },
+    {
+      name: "list_aviso_comments",
+      description: "Muestra los comentarios visibles de un aviso (incluida la URL de la foto del comentario si la tiene). Solo lectura.",
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          avisoID: { type: "number", description: "ID del aviso, tal como lo devuelve list_my_avisos (campo AvisoID)." },
+        },
+        required: ["avisoID"],
+      },
+    },
+    {
+      name: "add_aviso_comment",
+      description: "Añade un comentario a un aviso existente, en dos fases. Para previsualizar, llama con avisoID, message (texto obligatorio), publico (true por defecto) y opcionalmente una foto (image_path o image_base64, no ambos), sin preview_token ni campos de confirmación. La previsualización no publica nada ni sube la foto y devuelve la miniatura si hay foto. Enseña el resumen exacto y espera un sí explícito. Solo entonces vuelve a llamar con únicamente preview_token, confirm:true y human_confirmed:true. Si el usuario pide cambios, crea una nueva previsualización; nunca publiques por inferencia. Los comentarios con publico:false son internos y no aparecen al releer con list_aviso_comments.",
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          avisoID: { type: "number", description: "ID del aviso donde comentar (campo AvisoID de list_my_avisos)." },
+          message: { type: "string", description: "Texto del comentario (no vacío)." },
+          publico: { type: "boolean", description: "Visibilidad del comentario: true por defecto (público); false lo hace interno y no aparece en list_aviso_comments." },
+          image_path: { type: "string", description: "Ruta local opcional de una foto JPEG o PNG dentro de los directorios permitidos (GECOR_PHOTO_DIRS)." },
+          image_base64: { type: "string", description: "Foto JPEG o PNG opcional en base64 (admite prefijo data:image/...;base64,) si no se dispone de una ruta local." },
+          preview_token: { type: "string", description: "Solo para la segunda fase: token exacto devuelto por la previsualización." },
+          confirm: { type: "boolean", description: "Solo true tras el sí explícito al resumen exacto." },
+          human_confirmed: { type: "boolean", description: "Solo true tras la confirmación humana explícita." },
+        },
       },
     },
   ];
@@ -389,7 +464,160 @@ export function createMcpServer(client: GecorClient = new GecorClient()): Server
       if (args?.confirm !== true || args?.human_confirmed !== true) throw new Error("Se requiere confirm:true y human_confirmed:true.");
       return submitAviso(args);
     },
+
+    list_aviso_comments: async (args) => {
+      const avisoID = parseAvisoID(args?.avisoID);
+      const list = await client.getComentariosAviso(avisoID);
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              { avisoID, total: list.length, comentarios: list.map(mapComentario) },
+              null,
+              2,
+            ),
+          },
+        ],
+      };
+    },
+
+    add_aviso_comment: async (args) => {
+      const confirmationFields = ["preview_token", "confirm", "human_confirmed"];
+      const hasConfirmation = confirmationFields.some((key) => args?.[key] !== undefined);
+      if (!hasConfirmation) return previewComment(args);
+      if (Object.keys(args ?? {}).some((key) => !confirmationFields.includes(key))) throw new Error("La fase de confirmación solo acepta preview_token, confirm y human_confirmed.");
+      if (args?.confirm !== true || args?.human_confirmed !== true) throw new Error("Se requiere confirm:true y human_confirmed:true.");
+      return submitComment(args);
+    },
   };
+
+  async function previewComment(args: ToolArgs): Promise<ToolResult> {
+    const avisoID = parseAvisoID(args?.avisoID);
+    const message = String(args?.message ?? "").trim();
+    if (!message) throw new Error("El comentario no puede estar vacío: indica 'message' con el texto.");
+    const publico = args?.publico === undefined ? true : args.publico;
+    if (typeof publico !== "boolean") throw new Error("El campo 'publico' debe ser booleano (true por defecto).");
+
+    const imagePath = typeof args?.image_path === "string" && args.image_path.trim() ? args.image_path : undefined;
+    const imageBase64 = typeof args?.image_base64 === "string" && args.image_base64.trim() ? args.image_base64 : undefined;
+    if (imagePath && imageBase64) throw new Error("Proporciona solo image_path o image_base64, no ambos.");
+
+    let photo: PhotoInfo | undefined;
+    if (imagePath || imageBase64) {
+      try {
+        photo = await parsePhoto(imageBase64, imagePath);
+      } catch (err: any) {
+        throw new Error(`No se pudo procesar la imagen: ${err.message}`);
+      }
+    }
+
+    const previewToken = randomUUID();
+    storePendingPreview(pendingCommentPreviews, previewToken, {
+      payload: { avisoID, message, publico },
+      photoDataUri: photo?.dataUri,
+      expiresAt: Date.now() + PREVIEW_TTL_MS,
+    });
+
+    const preview = {
+      phase: "preview",
+      modo: "PREVISUALIZACIÓN (aún no se ha publicado nada ni se ha subido la foto)",
+      avisoID,
+      comentario: message,
+      publico,
+      visibilidad: publico ? "público" : "interno: con publico:false el comentario no aparece al releer con list_aviso_comments",
+      foto_adjunta: Boolean(photo),
+      ...(photo
+        ? {
+            foto: {
+              mime: photo.mime,
+              original_bytes: photo.bytes,
+              upload_bytes: photo.uploadBytes,
+              width: photo.width,
+              height: photo.height,
+              reducida: photo.reduced,
+              exif_conservado: photo.exifPreserved,
+              miniatura: Boolean(photo.thumbnail),
+              ...(photo.reductionWarning ? { aviso_reduccion: photo.reductionWarning } : {}),
+              ...(photo.thumbnailWarning ? { aviso_miniatura: photo.thumbnailWarning } : {}),
+            },
+            aviso_foto: photo.warning,
+          }
+        : {}),
+      preview_token: previewToken,
+      expira_en_segundos: PREVIEW_TTL_MS / 1000,
+      instruccion:
+        "Muestra este resumen exacto al usuario (aviso, texto, visibilidad y si lleva foto) y espera su sí explícito: confirmar publica un comentario real en GECOR. Si pide cambios, crea una nueva previsualización. Confirma solo ese sí exacto con add_aviso_comment, confirm:true, human_confirmed:true y este preview_token.",
+    };
+
+    return {
+      content: [
+        { type: "text", text: JSON.stringify(preview, null, 2) },
+        ...(photo ? thumbnailContent(photo) : []),
+      ],
+    };
+  }
+
+  async function submitComment(args: ToolArgs): Promise<ToolResult> {
+    if (args?.confirm !== true || args?.human_confirmed !== true) {
+      throw new Error("No publicado. Se requiere el sí explícito del usuario al resumen mostrado (confirm:true y human_confirmed:true).");
+    }
+    const previewToken = typeof args?.preview_token === "string" ? args.preview_token : "";
+    const preview = pendingCommentPreviews.get(previewToken);
+    if (!preview) throw new Error("Previsualización inexistente, vencida o ya utilizada. Genera una nueva previsualización y solicita aprobación otra vez.");
+    if (preview.expiresAt <= Date.now()) {
+      pendingCommentPreviews.delete(previewToken);
+      throw new Error("La previsualización venció. Genera una nueva previsualización y solicita aprobación otra vez.");
+    }
+    // Burn before any side effect so retries can never publish duplicate comments.
+    pendingCommentPreviews.delete(previewToken);
+
+    let fotoComentario: string | undefined;
+    if (preview.photoDataUri) {
+      try {
+        fotoComentario = await client.guardarFotoBase64(preview.photoDataUri);
+      } catch (err: any) {
+        throw new Error(`No se ha publicado ningún comentario: falló la subida de la foto (${err?.message || String(err)}). La previsualización ya se consumió; crea una nueva previsualización y solicita confirmación otra vez.`);
+      }
+    }
+
+    const payload = preview.payload;
+    let resultado: Record<string, unknown>;
+    try {
+      resultado = await client.nuevoComentarioAviso({
+        avisoID: payload.avisoID,
+        message: payload.message,
+        publico: payload.publico,
+        ...(fotoComentario ? { fotoComentario } : {}),
+      });
+    } catch (err: any) {
+      // Solo un 4xx descarta que el comentario se haya publicado; un 5xx (p. ej. 502/504 de pasarela) es tan ambiguo como un timeout.
+      const ambiguous = !(err instanceof GecorApiError && err.kind === "http" && err.status < 500);
+      throw new Error([
+        `Publicación NO confirmada: ${err?.message || String(err)}`,
+        fotoComentario ? "La foto se subió a GECOR, pero GECOR no confirmó la creación del comentario." : "GECOR no confirmó la creación del comentario.",
+        ambiguous ? "Al no haber respuesta definitiva, el resultado es ambiguo: el comentario podría haberse publicado igualmente." : "",
+        "No reintentes a ciegas: consulta primero list_aviso_comments y, solo si el comentario no aparece, crea una nueva previsualización y solicita confirmación otra vez.",
+      ].filter(Boolean).join(" "));
+    }
+
+    return {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify(
+            {
+              phase: "submitted",
+              estado: "ENVIADO_EXITOSAMENTE",
+              resultado: mapComentario(resultado),
+            },
+            null,
+            2,
+          ),
+        },
+      ],
+    };
+  }
 
   async function previewAviso(args: ToolArgs): Promise<ToolResult> {
     const imagePath = typeof args?.image_path === "string" && args.image_path.trim() ? args.image_path : undefined;

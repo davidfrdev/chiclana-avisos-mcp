@@ -1,6 +1,6 @@
 {
   "name": "chiclana-avisos-mcp",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Servidor MCP para la gestión de incidencias ciudadanas en Chiclana de la Frontera y municipios GECOR",
   "type": "module",
   "main": "dist/index.js",

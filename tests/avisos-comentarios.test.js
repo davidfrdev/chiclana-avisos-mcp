@@ -53,6 +53,7 @@ async function withServer(run, overrides = {}) {
     },
     async guardarFotoBase64(dataUri) {
       calls.upload.push(dataUri);
+      if (overrides.uploadError) throw overrides.uploadError;
       return "fixture-photo-url";
     },
     async nuevoComentarioAviso(input) {
@@ -108,7 +109,7 @@ test("getComentariosAviso posts token and avisoID to the official comments endpo
   }
 });
 
-test("nuevoComentarioAviso posts fotoComentario and never retries a write", async () => {
+test("nuevoComentarioAviso posts token, avisoID, message and publico, and never retries a write", async () => {
   const originalFetch = globalThis.fetch;
   const calls = [];
   globalThis.fetch = async (url, options) => {
@@ -118,19 +119,20 @@ test("nuevoComentarioAviso posts fotoComentario and never retries a write", asyn
   try {
     const client = new GecorClient({ baseUrl: "https://example.invalid" });
     client.ensureAuthenticated = async () => "fixture-token";
-    const created = await client.nuevoComentarioAviso({ avisoID: 2420595, message: "hola", publico: true, fotoComentario: "https://blob.example/comment.png" });
+    const created = await client.nuevoComentarioAviso({ avisoID: 2420595, message: "hola", publico: true });
     assert.equal(calls[0].url, "https://example.invalid/Incident/newComentarioAviso");
     assert.equal(calls[0].options.method, "POST");
     assert.equal(calls[0].body.token, "fixture-token");
     assert.equal(calls[0].body.avisoID, 2420595);
     assert.equal(calls[0].body.message, "hola");
     assert.equal(calls[0].body.publico, true);
-    assert.equal(calls[0].body.fotoComentario, "https://blob.example/comment.png");
+
     assert.equal(created.AvisoComentarioID, 11);
 
     calls.length = 0;
     await client.nuevoComentarioAviso({ avisoID: 2420595, message: "solo texto" });
     assert.equal(calls[0].body.fotoComentario, undefined);
+    assert.deepEqual(calls[0].body, { token: "fixture-token", avisoID: 2420595, message: "solo texto", publico: true });
     assert.equal(calls[0].body.publico, true);
 
     calls.length = 0;
@@ -251,16 +253,23 @@ test("add_aviso_comment previews without side effects and confirms only its boun
     assert.equal(result.estado, "ENVIADO_EXITOSAMENTE");
     assert.equal(result.resultado.AvisoComentarioID, 77);
     assert.equal(calls.upload.length, 1);
+    assert.equal(calls.submit.length, 2);
     assert.deepEqual(calls.submit, [
-      { avisoID: 2420595, message: "Sigue llena", publico: true, fotoComentario: "fixture-photo-url" },
+      { avisoID: 2420595, message: "Sigue llena", publico: true },
+      { avisoID: 2420595, message: "fixture-photo-url", publico: true },
     ]);
+    assert.equal(Object.hasOwn(calls.submit[0], "fotoComentario"), false);
+    assert.equal(Object.hasOwn(calls.submit[1], "fotoComentario"), false);
+    assert.equal(result.resultado.Comentario, "fixture-photo-url");
+    assert.equal(result.comentario_texto.Comentario, "Sigue llena");
+    assert.equal(result.comentario_foto.Comentario, "fixture-photo-url");
 
     const replay = await client.callTool({
       name: "add_aviso_comment",
       arguments: { preview_token: preview.preview_token, confirm: true, human_confirmed: true },
     });
     assert.equal(replay.isError, true);
-    assert.equal(calls.submit.length, 1);
+    assert.equal(calls.submit.length, 2, "replay must not publish again");
     assert.equal(calls.upload.length, 1);
     assert.deepEqual(calls.other, []);
   });
@@ -336,4 +345,21 @@ test("rejected comment write reports a definite failure without the ambiguous wa
     assert.match(text, /NO confirmada/);
     assert.doesNotMatch(text, /ambiguo/);
   }, { failWith: new GecorApiError(400, "Incident/newComentarioAviso", "bad request") });
+});
+
+test("a failed photo upload publishes neither the text nor the photo comment", async () => {
+  await withServer(async (client, calls) => {
+    const previewResult = await client.callTool({
+      name: "add_aviso_comment",
+      arguments: { avisoID: 2420595, message: "Texto que no debe quedar solo", image_base64: FIXTURE_IMAGE.toString("base64") },
+    });
+    const preview = JSON.parse(responseText(previewResult));
+    const failed = await client.callTool({
+      name: "add_aviso_comment",
+      arguments: { preview_token: preview.preview_token, confirm: true, human_confirmed: true },
+    });
+    assert.equal(failed.isError, true);
+    assert.match(responseText(failed), /falló la subida de la foto/);
+    assert.equal(calls.submit.length, 0, "no comment may be published when the upload fails");
+  }, { uploadError: new GecorApiError(500, "Incident/guardarFotoBase64", "boom") });
 });

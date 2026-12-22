@@ -243,7 +243,7 @@ export function createMcpServer(client: GecorClient = new GecorClient()): Server
     },
     {
       name: "add_aviso_comment",
-      description: "Añade un comentario a un aviso existente, en dos fases. Para previsualizar, llama con avisoID, message (texto obligatorio), publico (true por defecto) y opcionalmente una foto (image_path o image_base64, no ambos), sin preview_token ni campos de confirmación. La previsualización no publica nada ni sube la foto y devuelve la miniatura si hay foto. Enseña el resumen exacto y espera un sí explícito. Solo entonces vuelve a llamar con únicamente preview_token, confirm:true y human_confirmed:true. Si el usuario pide cambios, crea una nueva previsualización; nunca publiques por inferencia. Los comentarios con publico:false son internos y no aparecen al releer con list_aviso_comments.",
+      description: "Añade un comentario a un aviso existente, en dos fases. Para previsualizar, llama con avisoID, message (texto obligatorio), publico (true por defecto) y opcionalmente una foto (image_path o image_base64, no ambos), sin preview_token ni campos de confirmación. La previsualización no publica nada ni sube la foto y devuelve la miniatura si hay foto. Enseña el resumen exacto y espera un sí explícito. Solo entonces vuelve a llamar con únicamente preview_token, confirm:true y human_confirmed:true. Si el usuario pide cambios, crea una nueva previsualización; nunca publiques por inferencia. Con foto publica dos comentarios como hace la app: primero el texto y después un comentario cuyo texto es la URL original de la foto subida (no uses la URL _thumb, que es solo 100 px). Los comentarios con publico:false son internos y no aparecen al releer con list_aviso_comments.",
       inputSchema: {
         type: "object",
         additionalProperties: false,
@@ -572,33 +572,52 @@ export function createMcpServer(client: GecorClient = new GecorClient()): Server
     // Burn before any side effect so retries can never publish duplicate comments.
     pendingCommentPreviews.delete(previewToken);
 
-    let fotoComentario: string | undefined;
+    const payload = preview.payload;
+    let fotoUrl: string | undefined;
     if (preview.photoDataUri) {
       try {
-        fotoComentario = await client.guardarFotoBase64(preview.photoDataUri);
+        // Mismo formato que la app: primero el comentario de texto y después la foto como comentario aparte.
+        // La foto se sube primero para no dejar el texto solo si la subida falla.
+        fotoUrl = await client.guardarFotoBase64(preview.photoDataUri);
       } catch (err: any) {
         throw new Error(`No se ha publicado ningún comentario: falló la subida de la foto (${err?.message || String(err)}). La previsualización ya se consumió; crea una nueva previsualización y solicita confirmación otra vez.`);
       }
     }
 
-    const payload = preview.payload;
-    let resultado: Record<string, unknown>;
+    let textoResultado: Record<string, unknown>;
     try {
-      resultado = await client.nuevoComentarioAviso({
+      textoResultado = await client.nuevoComentarioAviso({
         avisoID: payload.avisoID,
         message: payload.message,
         publico: payload.publico,
-        ...(fotoComentario ? { fotoComentario } : {}),
       });
     } catch (err: any) {
       // Solo un 4xx descarta que el comentario se haya publicado; un 5xx (p. ej. 502/504 de pasarela) es tan ambiguo como un timeout.
       const ambiguous = !(err instanceof GecorApiError && err.kind === "http" && err.status < 500);
       throw new Error([
         `Publicación NO confirmada: ${err?.message || String(err)}`,
-        fotoComentario ? "La foto se subió a GECOR, pero GECOR no confirmó la creación del comentario." : "GECOR no confirmó la creación del comentario.",
+        fotoUrl ? "La foto se subió a GECOR, pero GECOR no confirmó la creación del comentario de texto." : "GECOR no confirmó la creación del comentario.",
         ambiguous ? "Al no haber respuesta definitiva, el resultado es ambiguo: el comentario podría haberse publicado igualmente." : "",
         "No reintentes a ciegas: consulta primero list_aviso_comments y, solo si el comentario no aparece, crea una nueva previsualización y solicita confirmación otra vez.",
       ].filter(Boolean).join(" "));
+    }
+
+    let fotoResultado: Record<string, unknown> | undefined;
+    if (fotoUrl) {
+      try {
+        fotoResultado = await client.nuevoComentarioAviso({
+          avisoID: payload.avisoID,
+          message: fotoUrl,
+          publico: payload.publico,
+        });
+      } catch (err: any) {
+        const ambiguous = !(err instanceof GecorApiError && err.kind === "http" && err.status < 500);
+        throw new Error([
+          `El comentario de texto SÍ se publicó, pero la foto NO está confirmada: ${err?.message || String(err)}`,
+          ambiguous ? "El resultado es ambiguo: el comentario con la foto podría haberse publicado igualmente." : "",
+          "No reintentes a ciegas: consulta list_aviso_comments y, solo si la foto no aparece, publica únicamente la foto (sin repetir el texto) con una nueva previsualización.",
+        ].filter(Boolean).join(" "));
+      }
     }
 
     return {
@@ -609,7 +628,9 @@ export function createMcpServer(client: GecorClient = new GecorClient()): Server
             {
               phase: "submitted",
               estado: "ENVIADO_EXITOSAMENTE",
-              resultado: mapComentario(resultado),
+              resultado: mapComentario(fotoResultado ?? textoResultado),
+              comentario_texto: mapComentario(textoResultado),
+              ...(fotoResultado ? { comentario_foto: mapComentario(fotoResultado) } : {}),
             },
             null,
             2,
